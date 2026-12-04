@@ -56,4 +56,7 @@ assert key_from_link("https://tricount.com/tsrxJKawDWGcLDKTev") == "tsrxJKawDWGc
 assert key_from_link("tsrxJKawDWGcLDKTev") == "tsrxJKawDWGcLDKTev"
 assert key_from_link("https://tricount.com/en/tABC/?utm=1") == "tABC"
 
+assert key_from_link("Hola, te he añadido a mi tricount: Alpes 2026. únete: https://tricount.com/tsrxJKawDWGcLDKTev") == "tsrxJKawDWGcLDKTev"
+assert key_from_link("https://www.tricount.com/es/tABC123?x=1 gracias") == "tABC123"
+
 print("Todas las pruebas OK")

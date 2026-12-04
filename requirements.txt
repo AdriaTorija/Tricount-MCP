@@ -1,3 +1,4 @@
 mcp>=1.10,<2
-tricount-api==0.1.1
+# Versión de GitHub revisada (0.1.2): la de PyPI (0.1.1) es más antigua.
+tricount-api @ https://github.com/elrandar/tricount-api/archive/207964c2e350d09a793929778288e04bfb6ac5f4.tar.gz
 cryptography

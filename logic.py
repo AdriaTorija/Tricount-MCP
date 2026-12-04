@@ -6,6 +6,7 @@ Se puede probar con `python test_logic.py` sin instalar nada.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from datetime import date, datetime, timedelta
 from typing import Callable, Iterable, TypeVar
@@ -121,6 +122,10 @@ def share_link(token: str) -> str:
 
 
 def key_from_link(value: str) -> str:
-    """Extrae la clave de un enlace de Tricount (o la devuelve tal cual)."""
+    """Extrae la clave de un enlace de Tricount, aunque venga dentro de un
+    mensaje ("Hola, únete: https://tricount.com/tXXXX"), o la devuelve tal cual."""
     v = (value or "").strip()
-    return v.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1]
+    m = re.search(r"tricount\.com/(?:[a-z]{2}/)?([A-Za-z0-9]+)", v)
+    if m:
+        return m.group(1)
+    return v.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1].split()[-1] if v else ""

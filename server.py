@@ -281,7 +281,7 @@ def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
         user = get_user(ctx)
         clave = key_from_link(enlace)
         api = user.api()
-        api.join_tricount(clave, fetch_full=False)
+        api.join_tricount(clave)
         for t in api.list_tricounts():
             if t.public_identifier_token == clave:
                 log(user, f"Tricount registrado: '{t.title}'")
@@ -647,7 +647,7 @@ def warm_up(users: list[User]) -> None:
             api = u.api()
             for k in u.initial_keys:
                 try:
-                    api.join_tricount(k, fetch_full=False)
+                    api.join_tricount(k)
                 except Exception as e:  # noqa: BLE001
                     print(f"[{u.name}] AVISO: no se pudo registrar {k}: {_http_detail(e)}", flush=True)
             titulos = [t.title for t in api.list_tricounts()]
