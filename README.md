@@ -38,47 +38,54 @@ había registrado aparecen automáticamente.
 
 No hay herramientas para borrar gastos, miembros ni tricounts.
 
-## Usuarios separados
+## Usuarios: autorregistro (recomendado)
 
-Un mismo servidor puede dar servicio a varias personas. Cada usuario tiene:
+Cualquiera con el **código de invitación** puede crear su propio conector sin
+que tengas que tocar Render:
 
-- **su propia URL secreta**: `https://TU-APP.onrender.com/<su secreto>/mcp`;
-- **su propia cuenta de Tricount** (sus credenciales), así que solo ve los
-  tricounts que él ha registrado o creado. El aislamiento lo hace la propia
-  API de Tricount: aunque hubiera un fallo en el servidor, la cuenta de un
-  usuario no puede listar los tricounts de otro.
+1. Entra en `https://TU-APP.onrender.com/registro` desde el móvil.
+2. Pone el código de invitación y, si quiere, su nombre.
+3. Recibe su URL personal `https://TU-APP.onrender.com/u/<token>/mcp` con las
+   instrucciones para Claude y ChatGPT.
 
-Una URL con un secreto que no existe devuelve 404.
+Cada usuario tiene **su propia cuenta de Tricount**: solo ve los tricounts que
+él registra o crea. No hay base de datos: la cuenta se calcula a partir del
+token y de `SERVER_KEY`, así que sigue siendo la misma tras reiniciar.
+
+- **La URL no se puede recuperar.** Si alguien la pierde, se registra de nuevo
+  y vuelve a registrar sus tricounts con su enlace (los tricounts no se pierden).
+- **No cambies nunca `SERVER_KEY`**: todos los usuarios pasarían a tener
+  cuentas nuevas y vacías.
+- Para dejar de admitir registros, cambia o borra `INVITE_CODE`. Las URLs ya
+  emitidas siguen funcionando.
+- Tras 5 intentos fallidos de código desde una misma IP, se bloquea 10 minutos.
+- Las URLs no se escriben en los logs.
+
+## Usuarios fijos (opcional, como en versiones anteriores)
+
+Siguen funcionando, en `https://TU-APP.onrender.com/<secreto>/mcp`:
+
+- uno: `MCP_SECRET`, `TRICOUNT_CREDENTIALS_B64`, `TRICOUNT_KEYS`;
+- varios: `TRICOUNT_USERS=adria,chema` y `MCP_SECRET_<NOMBRE>`,
+  `TRICOUNT_CREDENTIALS_B64_<NOMBRE>`, `TRICOUNT_KEYS_<NOMBRE>`.
+
+Sirve para conservar una cuenta antigua con sus tricounts ya registrados.
 
 ## Despliegue en Render
 
 1. *New → Web Service* → repo `Tricount-Pro` → Docker → plan Free.
-2. Variables de entorno (ejemplo con dos usuarios, `adria` y `chema`):
+2. Variables de entorno (solo una vez):
 
    | Variable | Valor |
    |---|---|
-   | `TRICOUNT_USERS` | `adria,chema` |
-   | `MCP_SECRET_ADRIA` | secreto largo y aleatorio de Adria |
-   | `TRICOUNT_CREDENTIALS_B64_ADRIA` | credenciales de Adria (las de la versión anterior) |
-   | `MCP_SECRET_CHEMA` | otro secreto, distinto |
-   | `TRICOUNT_CREDENTIALS_B64_CHEMA` | vacío la primera vez (ver abajo) |
-   | `TRICOUNT_KEYS_<NOMBRE>` | opcional: enlaces a registrar al arrancar, separados por comas |
+   | `SERVER_KEY` | ≥ 32 caracteres aleatorios. No la cambies nunca. |
+   | `INVITE_CODE` | el código que darás a quien quiera usarlo |
+   | `MCP_SECRET` + `TRICOUNT_CREDENTIALS_B64` | opcional: tu cuenta antigua |
 
-3. Si un usuario no tiene credenciales, al arrancar aparecen en los logs entre
-   `=== NUEVAS CREDENCIALES de 'chema' ===` y `=== FIN CREDENCIALES ===`.
-   Cópialas en su variable `TRICOUNT_CREDENTIALS_B64_<NOMBRE>` y guarda.
-4. En los logs debe salir `[adria] Conectado. Tricounts: …` para cada usuario.
-5. Cada persona añade en Claude su conector con **su** URL.
+3. En los logs: `Autorregistro: activado en /registro`.
+4. Abre `/registro`, crea tu conector y añádelo en Claude.
 
-**Para añadir a alguien más:** añade su nombre a `TRICOUNT_USERS`, crea su
-`MCP_SECRET_<NOMBRE>`, guarda, copia sus credenciales de los logs y pásale su URL.
-
-**Modo de un solo usuario:** si no defines `TRICOUNT_USERS`, se usan
-`MCP_SECRET`, `TRICOUNT_CREDENTIALS_B64` y `TRICOUNT_KEYS`, como antes.
-
-Las credenciales de cada usuario son como su contraseña: no se pueden repetir
-entre usuarios (el servidor no arranca si coinciden) y no deben compartirse.
-Quien administra Render puede ver todas las variables y los logs.
+Quien administra Render puede ver las variables y los logs del servidor.
 
 ## Ejemplos
 
@@ -91,4 +98,5 @@ Quien administra Render puede ver todas las variables y los logs.
 ## Pruebas
 
 `python test_logic.py` prueba la lógica (búsqueda de nombres, repartos al
-céntimo, fechas y liquidación) sin instalar nada.
+céntimo, fechas y liquidación) sin instalar nada. `python test_accounts.py`
+prueba los tokens y la derivación de cuentas (necesita `cryptography`).

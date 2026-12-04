@@ -1,49 +1,54 @@
 """
 Tricount-Pro: servidor MCP para gestionar VARIOS tricounts desde Claude
-(o cualquier cliente MCP, como ChatGPT), con USUARIOS SEPARADOS.
+(o cualquier cliente MCP, como ChatGPT), con usuarios separados.
 
-Cada usuario tiene:
-  - su propia URL secreta:  https://TU-APP/<secreto>/mcp
-  - su propia cuenta de "dispositivo" en Tricount (sus credenciales), así que
-    solo ve los tricounts que ÉL ha registrado o creado. El aislamiento lo
-    garantiza la propia API de Tricount, no solo este servidor.
+Dos tipos de usuario, compatibles entre sí:
 
-La librería no permite iniciar sesión con la cuenta personal de Tricount; los
-tricounts se registran con su enlace o se crean desde aquí.
+1. AUTORREGISTRADOS (recomendado). Con SERVER_KEY e INVITE_CODE, cualquiera
+   con el código entra en /registro y obtiene su URL personal
+   /u/<token>/mcp. No hay base de datos: su cuenta de Tricount se deriva del
+   token con SERVER_KEY (ver accounts.py). No hay que tocar Render por cada
+   usuario nuevo.
+
+2. FIJOS (configurados con variables, como en versiones anteriores):
+   - un usuario: MCP_SECRET, TRICOUNT_CREDENTIALS_B64, TRICOUNT_KEYS
+   - varios: TRICOUNT_USERS="adria,chema" y MCP_SECRET_<NOMBRE>,
+     TRICOUNT_CREDENTIALS_B64_<NOMBRE>, TRICOUNT_KEYS_<NOMBRE>
+   URL: /<secreto>/mcp
+
+Cada usuario tiene su propia cuenta de "dispositivo" en Tricount, así que solo
+ve los tricounts que él ha registrado o creado. La librería no permite iniciar
+sesión con la cuenta personal de Tricount.
 
 No hay herramientas para borrar gastos, miembros ni tricounts.
 
-Variables de entorno
---------------------
-Modo varios usuarios:
-  TRICOUNT_USERS                 Nombres separados por comas: "adria,chema"
-  MCP_SECRET_<NOMBRE>            Secreto de la URL de ese usuario (≥ 24 caracteres)
-  TRICOUNT_CREDENTIALS_B64_<NOMBRE>  Credenciales de ese usuario. Si faltan, se
-                                 generan al arrancar y se muestran en los logs.
-  TRICOUNT_KEYS_<NOMBRE>         Opcional: claves/enlaces a registrar al arrancar.
-  (<NOMBRE> en mayúsculas: MCP_SECRET_ADRIA, TRICOUNT_CREDENTIALS_B64_CHEMA…)
-
-Modo un solo usuario (compatible con la versión anterior), si no hay
-TRICOUNT_USERS: MCP_SECRET, TRICOUNT_CREDENTIALS_B64, TRICOUNT_KEYS.
-
-Otras: TRICOUNT_USER_AGENT (opcional), PORT (por defecto 8000).
+Variables:
+  SERVER_KEY      ≥ 32 caracteres aleatorios. NO la cambies nunca: de ella
+                  dependen las cuentas de los usuarios autorregistrados.
+  INVITE_CODE     Código que hay que poner en /registro.
+  TRICOUNT_USER_AGENT (opcional), PORT (por defecto 8000).
 """
 
-from __future__ import annotations
-
+import asyncio
 import base64
 import contextlib
+import contextvars
+import hmac
+import html
 import json
 import os
 import re
 import threading
+import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from tricount import Category, Credentials, TricountAPI
 
+from accounts import derive_credentials, new_token, verify_token
 from logic import find_one, key_from_link, norm, parse_date, settle, share_link, split_equal
 
 PORT = int(os.environ.get("PORT", "8000"))
@@ -100,10 +105,15 @@ class User:
     secret: str
     creds_b64: str
     initial_keys: list[str]
+    # Para usuarios autorregistrados: credenciales derivadas (app_id, pem).
+    derived: Callable[[], tuple[str, str]] | None = None
     _client: TricountAPI | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def _credentials(self) -> Credentials:
+        if self.derived is not None:
+            app_id, pem = self.derived()
+            return Credentials(app_id=app_id, public_key_pem=pem)
         if self.creds_b64:
             try:
                 raw = base64.b64decode("".join(self.creds_b64.split())).decode("utf-8")
@@ -170,7 +180,7 @@ def load_users(env: dict[str, str] | None = None) -> list[User]:
                 creds_b64=env.get(f"TRICOUNT_CREDENTIALS_B64_{up}", "").strip(),
                 initial_keys=keys(env.get(f"TRICOUNT_KEYS_{up}")),
             ))
-    else:
+    elif env.get("MCP_SECRET", "").strip():
         users.append(User(
             name="default",
             secret=env.get("MCP_SECRET", "").strip(),
@@ -191,7 +201,7 @@ def load_users(env: dict[str, str] | None = None) -> list[User]:
 
 
 # --------------------------------------------------------------------------
-# Herramientas (una instancia por usuario)
+# Herramientas (un único servidor; el usuario se resuelve en cada petición)
 # --------------------------------------------------------------------------
 
 def _activos(t: Any) -> list[Any]:
@@ -222,8 +232,9 @@ def _resumen(t: Any) -> dict:
     }
 
 
-def build_server(user: User) -> FastMCP:
-    """Crea un servidor MCP cuyas herramientas solo usan la cuenta de `user`."""
+def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
+    """Servidor MCP único. Cada herramienta averigua el usuario de la petición
+    con `get_user(ctx)` y solo usa la cuenta de Tricount de ese usuario."""
     mcp = FastMCP(
         "tricount-pro",
         instructions=INSTRUCTIONS,
@@ -233,9 +244,10 @@ def build_server(user: User) -> FastMCP:
         streamable_http_path="/mcp",
         stateless_http=True,
     )
-    log = lambda msg: print(f"[{user.name}] {msg}", flush=True)  # noqa: E731
+    def log(user: "User", msg: str) -> None:
+        print(f"[{user.name}] {msg}", flush=True)
 
-    def _find(nombre: str | None) -> Any:
+    def _find(user: "User", nombre: str | None) -> Any:
         tricounts = user.api().list_tricounts()
         if not tricounts:
             raise ValueError("No hay tricounts registrados. Usa registrar_tricount o crear_tricount.")
@@ -251,32 +263,36 @@ def build_server(user: User) -> FastMCP:
         return find_one(tricounts, nombre, lambda t: t.title, "tricount")
 
     @mcp.tool()
-    def listar_tricounts() -> list[dict]:
+    def listar_tricounts(ctx: Context) -> list[dict]:
         """Lista todos los tricounts registrados: nombre, moneda, miembros y enlace."""
+        user = get_user(ctx)
         return [_resumen(t) for t in user.api().list_tricounts()]
 
     @mcp.tool()
-    def ver_tricount(tricount: str | None = None) -> dict:
+    def ver_tricount(ctx: Context, tricount: str | None = None) -> dict:
         """Detalle de un tricount (por nombre o enlace): miembros, moneda, enlace y categorías."""
-        return {**_resumen(_find(tricount)), "categorias": CATEGORIAS_ES}
+        user = get_user(ctx)
+        return {**_resumen(_find(user, tricount)), "categorias": CATEGORIAS_ES}
 
     @mcp.tool()
-    def registrar_tricount(enlace: str) -> dict:
+    def registrar_tricount(ctx: Context, enlace: str) -> dict:
         """Registra un tricount existente a partir de su enlace para compartir
         (https://tricount.com/tXXXX) o de su clave. Solo hace falta una vez."""
+        user = get_user(ctx)
         clave = key_from_link(enlace)
         api = user.api()
         api.join_tricount(clave, fetch_full=False)
         for t in api.list_tricounts():
             if t.public_identifier_token == clave:
-                log(f"Tricount registrado: '{t.title}'")
+                log(user, f"Tricount registrado: '{t.title}'")
                 return {"ok": True, **_resumen(t)}
         raise ValueError(f"No se pudo registrar el tricount con clave '{clave}'. ¿Es correcto el enlace?")
 
     @mcp.tool()
-    def crear_tricount(nombre: str, miembros: list[str], moneda: str = "EUR", descripcion: str = "") -> dict:
+    def crear_tricount(ctx: Context, nombre: str, miembros: list[str], moneda: str = "EUR", descripcion: str = "") -> dict:
         """Crea un tricount nuevo con sus miembros (p. ej. ["Adria", "Chema", "Joan"]).
         Devuelve el enlace: ábrelo en el móvil para añadirlo a tu app de Tricount."""
+        user = get_user(ctx)
         if not miembros:
             raise ValueError("Indica al menos un miembro.")
         api = user.api()
@@ -287,14 +303,15 @@ def build_server(user: User) -> FastMCP:
         if nuevos:
             api.add_members(t, nuevos)
             t = api.get_tricount_by_id(tid)
-        log(f"Tricount creado: '{t.title}'")
+        log(user, f"Tricount creado: '{t.title}'")
         return {"ok": True, **_resumen(t)}
 
     @mcp.tool()
-    def anadir_miembros(tricount: str | None, nombres: list[str]) -> dict:
+    def anadir_miembros(ctx: Context, tricount: str | None, nombres: list[str]) -> dict:
         """Añade miembros nuevos a un tricount."""
+        user = get_user(ctx)
         api = user.api()
-        t = _find(tricount)
+        t = _find(user, tricount)
         existentes = {norm(m.display_name) for m in _activos(t)}
         nuevos = [n.strip() for n in nombres if n.strip() and norm(n) not in existentes]
         if not nuevos:
@@ -305,6 +322,7 @@ def build_server(user: User) -> FastMCP:
 
     @mcp.tool()
     def anadir_gasto(
+        ctx: Context,
         tricount: str | None,
         descripcion: str,
         importe: float,
@@ -329,13 +347,14 @@ def build_server(user: User) -> FastMCP:
           alquiler, compras u otros.
         - fecha: "AAAA-MM-DD", "DD/MM/AAAA", "hoy" o "ayer". Por defecto, hoy.
         """
+        user = get_user(ctx)
         if importe <= 0:
             raise ValueError("El importe debe ser positivo.")
         if sum(x is not None for x in (repartir_entre, importes_por_persona, proporciones)) > 1:
             raise ValueError("Indica solo una forma de reparto.")
 
         api = user.api()
-        t = _find(tricount)
+        t = _find(user, tricount)
         payer = _member(t, pagado_por)
         cat = _categoria(categoria)
         when = parse_date(fecha)
@@ -367,7 +386,7 @@ def build_server(user: User) -> FastMCP:
             )
             reparto = {m.display_name: v for m, v in allocations}
 
-        log(f"Gasto en '{t.title}': {descripcion} {importe} {t.currency} pagado por {payer.display_name} (id {tx_id})")
+        log(user, f"Gasto en '{t.title}': {descripcion} {importe} {t.currency} pagado por {payer.display_name} (id {tx_id})")
         return {
             "ok": True, "id": tx_id, "tricount": t.title, "descripcion": descripcion,
             "importe": importe, "moneda": t.currency, "pagado_por": payer.display_name,
@@ -376,12 +395,13 @@ def build_server(user: User) -> FastMCP:
         }
 
     @mcp.tool()
-    def registrar_reembolso(tricount: str | None, de: str, a: str, importe: float, fecha: str | None = None) -> dict:
+    def registrar_reembolso(ctx: Context, tricount: str | None, de: str, a: str, importe: float, fecha: str | None = None) -> dict:
         """Registra que el miembro `de` le ha devuelto `importe` al miembro `a`."""
+        user = get_user(ctx)
         if importe <= 0:
             raise ValueError("El importe debe ser positivo.")
         api = user.api()
-        t = _find(tricount)
+        t = _find(user, tricount)
         pagador, receptor = _member(t, de), _member(t, a)
         if pagador.uuid == receptor.uuid:
             raise ValueError("El que paga y el que recibe no pueden ser la misma persona.")
@@ -390,22 +410,24 @@ def build_server(user: User) -> FastMCP:
             tricount=t, payer=pagador, receiver=receptor, amount=importe,
             description=f"{pagador.display_name} → {receptor.display_name}", date=parse_date(fecha),
         )
-        log(f"Reembolso en '{t.title}': {pagador.display_name} -> {receptor.display_name} {importe}")
+        log(user, f"Reembolso en '{t.title}': {pagador.display_name} -> {receptor.display_name} {importe}")
         return {"ok": True, "id": tx_id, "tricount": t.title, "de": pagador.display_name,
                 "a": receptor.display_name, "importe": importe, "moneda": t.currency}
 
     @mcp.tool()
-    def ver_saldos(tricount: str | None = None) -> dict:
+    def ver_saldos(ctx: Context, tricount: str | None = None) -> dict:
         """Saldos de un tricount (positivo = le deben; negativo = debe) y una
         propuesta de pagos para dejarlo todo a cero."""
-        t = _find(tricount)
+        user = get_user(ctx)
+        t = _find(user, tricount)
         saldos = {n: round(float(b), 2) for n, b in user.api().get_balances(t).items()}
         return {"tricount": t.title, "moneda": t.currency, "saldos": saldos, "para_saldar": settle(saldos)}
 
     @mcp.tool()
-    def ultimos_gastos(tricount: str | None = None, cuantos: int = 10) -> list[dict]:
+    def ultimos_gastos(ctx: Context, tricount: str | None = None, cuantos: int = 10) -> list[dict]:
         """Últimos gastos de un tricount (por defecto 10, máximo 50)."""
-        t = _find(tricount)
+        user = get_user(ctx)
+        t = _find(user, tricount)
         txs = [x for x in t.transactions if str(getattr(x.status, "value", x.status)) == "ACTIVE"]
         txs.sort(key=lambda x: str(x.date or ""), reverse=True)
         out = []
@@ -421,43 +443,205 @@ def build_server(user: User) -> FastMCP:
         return out
 
     @mcp.tool()
-    def quitar_tricount(tricount: str) -> dict:
+    def quitar_tricount(ctx: Context, tricount: str) -> dict:
         """Quita un tricount de tu lista. NO lo borra: el tricount y sus gastos
         siguen intactos, y se puede volver a registrar con su enlace."""
-        t = _find(tricount)
+        user = get_user(ctx)
+        t = _find(user, tricount)
         user.api().leave_tricount(t)
-        log(f"Tricount quitado de la lista: '{t.title}'")
+        log(user, f"Tricount quitado de la lista: '{t.title}'")
         return {"ok": True, "quitado": t.title, "enlace_para_volver": share_link(t.public_identifier_token)}
 
     return mcp
 
 
+
+
 # --------------------------------------------------------------------------
-# Aplicación web: una ruta /<secreto>/mcp por usuario
+# Usuarios: fijos (variables de entorno) y autorregistrados (/registro)
 # --------------------------------------------------------------------------
 
-def build_app(users: list[User]):
+SERVER_KEY = os.environ.get("SERVER_KEY", "").strip()
+INVITE_CODE = os.environ.get("INVITE_CODE", "").strip()
+
+STATIC_USERS: dict[str, User] = {}   # secreto -> usuario fijo
+DYNAMIC_USERS: dict[str, User] = {}  # id -> usuario autorregistrado
+_dyn_lock = threading.Lock()
+_CURRENT_USER: contextvars.ContextVar[User | None] = contextvars.ContextVar("tricount_user", default=None)
+
+
+def _dynamic_user(user_id: str) -> User:
+    with _dyn_lock:
+        u = DYNAMIC_USERS.get(user_id)
+        if u is None:
+            u = User(
+                name=f"u-{user_id[:6]}", secret="", creds_b64="", initial_keys=[],
+                derived=lambda uid=user_id: derive_credentials(SERVER_KEY, uid),
+            )
+            DYNAMIC_USERS[user_id] = u
+        return u
+
+
+def resolve_path(path: str) -> User | None:
+    """Usuario al que corresponde una ruta /<secreto>/mcp o /u/<token>/mcp."""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) == 3 and parts[0] == "u" and parts[2] == "mcp":
+        uid = verify_token(SERVER_KEY, parts[1])
+        return _dynamic_user(uid) if uid else None
+    if len(parts) == 2 and parts[1] == "mcp":
+        return STATIC_USERS.get(parts[0])
+    return None
+
+
+def current_user(ctx: Context) -> User:
+    """Usuario de la petición en curso (lo marca UserRouter)."""
+    u = None
+    try:
+        u = ctx.request_context.request.scope.get("tricount_user")
+    except Exception:  # noqa: BLE001
+        pass
+    u = u or _CURRENT_USER.get()
+    if u is None:
+        raise RuntimeError("No se pudo identificar al usuario de esta conexión.")
+    return u
+
+
+class UserRouter:
+    """Envía /<secreto>/mcp y /u/<token>/mcp al servidor MCP (marcando el
+    usuario) y el resto a la web. Cualquier otra ruta a /mcp devuelve 404."""
+
+    def __init__(self, mcp_app, web_app):
+        self.mcp_app, self.web_app = mcp_app, web_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.web_app(scope, receive, send)
+        path = scope.get("path", "")
+        if path.rstrip("/").endswith("/mcp") or path.rstrip("/") == "/mcp":
+            user = resolve_path(path)
+            if user is None:
+                from starlette.responses import PlainTextResponse
+                return await PlainTextResponse("Not Found", status_code=404)(scope, receive, send)
+            scope = dict(scope, path="/mcp", raw_path=b"/mcp", tricount_user=user)
+            token = _CURRENT_USER.set(user)
+            try:
+                return await self.mcp_app(scope, receive, send)
+            finally:
+                _CURRENT_USER.reset(token)
+        return await self.web_app(scope, receive, send)
+
+
+# --------------------------------------------------------------------------
+# Página de registro
+# --------------------------------------------------------------------------
+
+_fails: dict[str, list[float]] = {}
+
+PAGE = """<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tricount-Pro · Registro</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:0 auto;padding:24px 18px;
+color:#1d2327;background:#f6f7f9;line-height:1.5}}
+h1{{font-size:1.5rem;margin:0 0 4px}} .sub{{color:#5b6670;margin:0 0 20px}}
+.card{{background:#fff;border-radius:14px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}}
+label{{display:block;font-weight:600;margin:12px 0 6px}}
+input{{width:100%;box-sizing:border-box;font-size:1rem;padding:12px;border:1px solid #cfd6dc;border-radius:10px}}
+button{{width:100%;margin-top:16px;font-size:1rem;padding:13px;border:0;border-radius:10px;background:#1a7f5a;color:#fff;font-weight:600}}
+.url{{font-family:ui-monospace,monospace;font-size:.85rem;word-break:break-all;background:#eef6f2;padding:12px;border-radius:10px}}
+.err{{color:#b42318;font-weight:600}} ol{{padding-left:20px}} li{{margin:6px 0}} small{{color:#5b6670}}
+</style></head><body>
+<h1>Tricount-Pro</h1><p class="sub">Gestiona tus tricounts desde Claude o ChatGPT.</p>
+{content}
+</body></html>"""
+
+FORM = """<div class="card"><form method="post" action="/registro">
+{error}
+<label for="code">Código de invitación</label>
+<input id="code" name="code" type="password" autocomplete="off" required>
+<label for="name">Tu nombre <small>(opcional, solo para identificarte en los logs)</small></label>
+<input id="name" name="name" maxlength="40" autocomplete="off">
+<button type="submit">Crear mi conector</button>
+</form></div>"""
+
+DONE = """<div class="card"><p><b>¡Listo{name}!</b> Esta es tu URL personal:</p>
+<div class="url" id="u">{url}</div>
+<button type="button" onclick="navigator.clipboard.writeText(document.getElementById('u').textContent).then(()=>this.textContent='Copiada ✓')">Copiar URL</button>
+<p class="err">Guárdala ahora: no se puede recuperar. Es como una contraseña, no la compartas.</p></div>
+<div class="card"><b>Claude</b><ol>
+<li>Ajustes → Conectores → Añadir conector personalizado.</li>
+<li>Nombre: Tricount. URL: la de arriba.</li>
+<li>En un chat nuevo, activa el conector y prueba: «¿qué tricounts tengo?»</li></ol>
+<b>ChatGPT</b><ol><li>Añade un servidor MCP personalizado con la misma URL, sin autenticación.</li></ol></div>
+<div class="card"><b>Primeros pasos</b><ol>
+<li>Registra tus tricounts: «registra este tricount: https://tricount.com/t…» (el enlace sale en Compartir, en la app).</li>
+<li>O crea uno: «crea un tricount "Viaje" con Ana, Luis y yo».</li>
+<li>Añade gastos: «45,70 € de cena, pagó Ana, entre Luis y yo».</li></ol></div>"""
+
+
+def build_web(mcp: FastMCP):
     from starlette.applications import Starlette
-    from starlette.responses import PlainTextResponse
-    from starlette.routing import Mount, Route
+    from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+    from starlette.routing import Route
 
-    servers = [(u, build_server(u)) for u in users]
-    # streamable_http_app() se llama antes del lifespan: crea el session_manager.
-    routes = [Mount(f"/{u.secret}", app=s.streamable_http_app()) for u, s in servers]
-    routes.append(Route("/", lambda request: PlainTextResponse("ok"), methods=["GET", "HEAD"]))
+    async def home(request):
+        if request.method == "HEAD":
+            return PlainTextResponse("ok")
+        return RedirectResponse("/registro")
+
+    async def registro(request):
+        if not (SERVER_KEY and INVITE_CODE):
+            return HTMLResponse(PAGE.format(content='<div class="card">El registro está desactivado.</div>'))
+        if request.method == "GET":
+            return HTMLResponse(PAGE.format(content=FORM.format(error="")))
+
+        ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
+        now = time.time()
+        recent = [t for t in _fails.get(ip, []) if now - t < 600]
+        _fails[ip] = recent
+        if len(recent) >= 5:
+            return HTMLResponse(PAGE.format(content=FORM.format(
+                error='<p class="err">Demasiados intentos. Espera unos minutos.</p>')), status_code=429)
+
+        form = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
+        code = (form.get("code") or [""])[0].strip()
+        name = re.sub(r"[^\w .-]", "", (form.get("name") or [""])[0]).strip()[:40]
+        if not hmac.compare_digest(code.encode(), INVITE_CODE.encode()):
+            recent.append(now)
+            await asyncio.sleep(1)
+            return HTMLResponse(PAGE.format(content=FORM.format(
+                error='<p class="err">Código de invitación incorrecto.</p>')), status_code=403)
+
+        token = new_token(SERVER_KEY)
+        uid = verify_token(SERVER_KEY, token)
+        print(f"[registro] Nuevo usuario u-{uid[:6]}" + (f" ({name})" if name else ""), flush=True)
+        base = f"https://{request.headers.get('host', request.url.netloc)}"
+        url = f"{base}/u/{token}/mcp"
+        return HTMLResponse(PAGE.format(content=DONE.format(
+            url=html.escape(url), name=f", {html.escape(name)}" if name else "")))
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
-        async with contextlib.AsyncExitStack() as stack:
-            for _, s in servers:
-                await stack.enter_async_context(s.session_manager.run())
+        async with mcp.session_manager.run():
             yield
 
-    return Starlette(routes=routes, lifespan=lifespan)
+    return Starlette(
+        routes=[
+            Route("/", home, methods=["GET", "HEAD"]),
+            Route("/registro", registro, methods=["GET", "POST"]),
+        ],
+        lifespan=lifespan,
+    )
+
+
+def build_app():
+    mcp = build_server(current_user)
+    mcp_app = mcp.streamable_http_app()  # crea session_manager (lo arranca el lifespan de la web)
+    return UserRouter(mcp_app, build_web(mcp))
 
 
 def warm_up(users: list[User]) -> None:
-    """Conecta cada usuario al arrancar, registra sus claves iniciales y lo muestra en los logs."""
+    """Conecta los usuarios fijos al arrancar y registra sus claves iniciales."""
     for u in users:
         try:
             api = u.api()
@@ -475,7 +659,14 @@ def warm_up(users: list[User]) -> None:
 if __name__ == "__main__":
     import uvicorn
 
-    USERS = load_users()
-    print("Usuarios: " + ", ".join(u.name for u in USERS), flush=True)
-    warm_up(USERS)
-    uvicorn.run(build_app(USERS), host="0.0.0.0", port=PORT)
+    users = load_users()
+    STATIC_USERS.update({u.secret: u for u in users})
+    if not users and not SERVER_KEY:
+        raise SystemExit("Configura SERVER_KEY (y INVITE_CODE) o al menos un usuario fijo (MCP_SECRET).")
+    if SERVER_KEY and len(SERVER_KEY) < 32:
+        raise SystemExit("SERVER_KEY debe tener al menos 32 caracteres.")
+    print("Usuarios fijos: " + (", ".join(u.name for u in users) or "(ninguno)"), flush=True)
+    print("Autorregistro: " + ("activado en /registro" if SERVER_KEY and INVITE_CODE else "desactivado"), flush=True)
+    warm_up(users)
+    # access_log=False: así las URLs secretas no aparecen en los logs.
+    uvicorn.run(build_app(), host="0.0.0.0", port=PORT, access_log=False)
