@@ -81,7 +81,9 @@ CATEGORIAS_ES = sorted(k for k in CATEGORIAS if k not in {c.name.lower() for c i
 INSTRUCTIONS = (
     "Gestiona varios tricounts del usuario. Si no sabes a qué tricount se "
     "refiere, llama a listar_tricounts y pregunta. Antes de añadir un gasto, "
-    "usa ver_tricount para obtener los nombres exactos de los miembros. Los "
+    "usa ver_tricount para obtener los nombres exactos de los miembros. Si en "
+    "ver_tricount 'tu_eres' está vacío, pregunta al usuario qué miembro es y "
+    "llama a soy_yo, para que sus gastos aparezcan como añadidos por él. Los "
     "importes van en unidades de la moneda (12.50), no en céntimos. Confirma "
     "con el usuario tricount, concepto, importe, quién pagó, el reparto y la "
     "fecha antes de llamar a anadir_gasto, registrar_reembolso o crear_tricount."
@@ -229,6 +231,7 @@ def _resumen(t: Any) -> dict:
         "miembros": [m.display_name for m in _activos(t)],
         "num_gastos": len(t.transactions),
         "enlace": share_link(t.public_identifier_token),
+        "tu_eres": getattr(getattr(t, "linked_member", None), "display_name", None),
     }
 
 
@@ -275,9 +278,11 @@ def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
         return {**_resumen(_find(user, tricount)), "categorias": CATEGORIAS_ES}
 
     @mcp.tool()
-    def registrar_tricount(ctx: Context, enlace: str) -> dict:
+    def registrar_tricount(ctx: Context, enlace: str, soy: str | None = None) -> dict:
         """Registra un tricount existente a partir de su enlace para compartir
-        (https://tricount.com/tXXXX) o de su clave. Solo hace falta una vez."""
+        (https://tricount.com/tXXXX) o de su clave. Solo hace falta una vez.
+        - soy: (opcional) el miembro que es el usuario, para que los gastos
+          aparezcan en la app como añadidos por él. Si no lo sabes, pregúntalo."""
         user = get_user(ctx)
         clave = key_from_link(enlace)
         api = user.api()
@@ -285,13 +290,32 @@ def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
         for t in api.list_tricounts():
             if t.public_identifier_token == clave:
                 log(user, f"Tricount registrado: '{t.title}'")
+                if soy:
+                    t = _vincular(user, t, soy)
                 return {"ok": True, **_resumen(t)}
         raise ValueError(f"No se pudo registrar el tricount con clave '{clave}'. ¿Es correcto el enlace?")
 
+    def _vincular(user: "User", t: Any, miembro: str) -> Any:
+        m = _member(t, miembro)
+        api = user.api()
+        api.link_to_member(t, m)
+        log(user, f"Vinculado como '{m.display_name}' en '{t.title}'")
+        return api.get_tricount_by_id(t.id)
+
     @mcp.tool()
-    def crear_tricount(ctx: Context, nombre: str, miembros: list[str], moneda: str = "EUR", descripcion: str = "") -> dict:
+    def soy_yo(ctx: Context, tricount: str | None, miembro: str) -> dict:
+        """Indica qué miembro del tricount es el usuario. Así, los gastos que
+        añada aparecen en la app de Tricount como añadidos por ese miembro (y
+        no por otro). Hazlo una vez por tricount."""
+        user = get_user(ctx)
+        t = _vincular(user, _find(user, tricount), miembro)
+        return {"ok": True, **_resumen(t)}
+
+    @mcp.tool()
+    def crear_tricount(ctx: Context, nombre: str, miembros: list[str], moneda: str = "EUR", descripcion: str = "", soy: str | None = None) -> dict:
         """Crea un tricount nuevo con sus miembros (p. ej. ["Adria", "Chema", "Joan"]).
-        Devuelve el enlace: ábrelo en el móvil para añadirlo a tu app de Tricount."""
+        Devuelve el enlace: ábrelo en el móvil para añadirlo a tu app de Tricount.
+        - soy: (opcional) cuál de los miembros es el usuario."""
         user = get_user(ctx)
         if not miembros:
             raise ValueError("Indica al menos un miembro.")
@@ -304,6 +328,8 @@ def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
             api.add_members(t, nuevos)
             t = api.get_tricount_by_id(tid)
         log(user, f"Tricount creado: '{t.title}'")
+        if soy:
+            t = _vincular(user, t, soy)
         return {"ok": True, **_resumen(t)}
 
     @mcp.tool()
