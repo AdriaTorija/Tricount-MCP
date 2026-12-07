@@ -49,7 +49,10 @@ from mcp.server.fastmcp import Context, FastMCP
 from tricount import Category, Credentials, TricountAPI
 
 from accounts import derive_credentials, new_token, verify_token
-from logic import find_one, key_from_link, norm, parse_date, settle, share_link, split_equal
+from logic import (
+    TIPOS, filter_rows, find_one, key_from_link, norm, paginate, parse_date, settle,
+    share_link, split_equal, summarize, to_csv,
+)
 
 PORT = int(os.environ.get("PORT", "8000"))
 
@@ -233,6 +236,41 @@ def _resumen(t: Any) -> dict:
         "enlace": share_link(t.public_identifier_token),
         "tu_eres": getattr(getattr(t, "linked_member", None), "display_name", None),
     }
+
+
+CATEGORIA_ES = {
+    "FOOD_AND_DRINK": "comida", "GROCERIES": "supermercado", "TRANSPORT": "transporte",
+    "TRAVEL": "alojamiento", "ENTERTAINMENT": "ocio", "HEALTHCARE": "salud",
+    "INSURANCE": "seguro", "RENT_AND_UTILITIES": "alquiler", "SHOPPING": "compras",
+    "OTHER": "otros",
+}
+
+
+def _rows(t: Any) -> list[dict]:
+    """Movimientos del tricount (sin los eliminados), del más reciente al más antiguo."""
+    names = {m.uuid: m.display_name for m in t.members}
+    rows = []
+    for tx in t.transactions:
+        if str(getattr(tx.status, "value", tx.status)) == "INACTIVE":
+            continue
+        tipo_raw = str(getattr(tx.transaction_type, "value", tx.transaction_type))
+        reparto: dict[str, float] = {}
+        for a in getattr(tx, "allocations", None) or []:
+            n = names.get(a.membership_uuid, "?")
+            reparto[n] = round(reparto.get(n, 0) + abs(float(a.amount.value)), 2)
+        cat = getattr(tx, "category_custom", None) or CATEGORIA_ES.get(getattr(tx, "category", None) or "", None)
+        rows.append({
+            "id": tx.id,
+            "fecha": str(tx.date or "")[:10],
+            "descripcion": tx.description,
+            "tipo": TIPOS.get(tipo_raw, tipo_raw.lower()),
+            "categoria": cat,
+            "importe": round(abs(float(tx.amount.value)), 2),
+            "pagado_por": names.get(tx.membership_uuid_owner),
+            "reparto": reparto,
+        })
+    rows.sort(key=lambda r: (r["fecha"], r["id"] or 0), reverse=True)
+    return rows
 
 
 def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
@@ -450,23 +488,73 @@ def build_server(get_user: Callable[[Context], "User"]) -> FastMCP:
         return {"tricount": t.title, "moneda": t.currency, "saldos": saldos, "para_saldar": settle(saldos)}
 
     @mcp.tool()
-    def ultimos_gastos(ctx: Context, tricount: str | None = None, cuantos: int = 10) -> list[dict]:
-        """Últimos gastos de un tricount (por defecto 10, máximo 50)."""
+    def ultimos_gastos(ctx: Context, tricount: str | None = None, cuantos: int = 10) -> dict:
+        """Últimos movimientos de un tricount (por defecto 10, máximo 200).
+        Para el historial completo, con filtros y totales, usa historial."""
         user = get_user(ctx)
         t = _find(user, tricount)
-        txs = [x for x in t.transactions if str(getattr(x.status, "value", x.status)) == "ACTIVE"]
-        txs.sort(key=lambda x: str(x.date or ""), reverse=True)
-        out = []
-        for tx in txs[: max(1, min(cuantos, 50))]:
-            payer = t.get_member_by_uuid(tx.membership_uuid_owner)
-            out.append({
-                "fecha": str(tx.date)[:10],
-                "descripcion": tx.description,
-                "importe": abs(float(tx.amount.value)),
-                "tipo": str(getattr(tx.transaction_type, "value", tx.transaction_type)),
-                "pagado_por": payer.display_name if payer else None,
-            })
-        return out
+        rows = _rows(t)
+        cuantos = max(1, min(int(cuantos), 200))
+        return {"tricount": t.title, "moneda": t.currency, "total_movimientos": len(rows),
+                "mostrando": min(cuantos, len(rows)), "movimientos": rows[:cuantos]}
+
+    @mcp.tool()
+    def historial(
+        ctx: Context,
+        tricount: str | None = None,
+        desde: str | None = None,
+        hasta: str | None = None,
+        pagado_por: str | None = None,
+        buscar: str | None = None,
+        tipo: str | None = None,
+        pagina: int = 1,
+        por_pagina: int = 100,
+        con_reparto: bool = True,
+    ) -> dict:
+        """Historial COMPLETO de un tricount, del más reciente al más antiguo,
+        con totales. Incluye gastos, ingresos y reembolsos (también los ya
+        saldados).
+
+        - desde / hasta: fechas "AAAA-MM-DD", "DD/MM/AAAA", "hoy" o "ayer".
+        - pagado_por: solo los que pagó ese miembro.
+        - buscar: texto en el concepto (sin distinguir tildes ni mayúsculas).
+        - tipo: "gasto", "ingreso" o "reembolso".
+        - pagina / por_pagina: paginación (máx. 200 por página). Si
+          total_paginas > 1, pide las siguientes páginas para verlo todo.
+        - con_reparto: incluye cuánto le toca a cada persona en cada movimiento.
+        El "resumen" se calcula sobre TODOS los movimientos filtrados, no solo
+        sobre la página.
+        """
+        user = get_user(ctx)
+        t = _find(user, tricount)
+        todos = _rows(t)
+        rows = filter_rows(
+            todos, desde=parse_date(desde), hasta=parse_date(hasta),
+            pagado_por=_member(t, pagado_por).display_name if pagado_por else None,
+            buscar=buscar, tipo=tipo,
+        )
+        page, pagina, total_paginas = paginate(rows, pagina, por_pagina)
+        if not con_reparto:
+            page = [{k: v for k, v in r.items() if k != "reparto"} for r in page]
+        return {
+            "tricount": t.title, "moneda": t.currency,
+            "total_en_tricount": len(todos), "total_filtrados": len(rows),
+            "pagina": pagina, "total_paginas": total_paginas,
+            "resumen": summarize(rows),
+            "movimientos": page,
+        }
+
+    @mcp.tool()
+    def exportar_csv(ctx: Context, tricount: str | None = None) -> dict:
+        """Todo el historial de un tricount en CSV (separador ';', decimales con
+        coma), con una columna por miembro con su parte. Útil para pasarlo a
+        una hoja de cálculo."""
+        user = get_user(ctx)
+        t = _find(user, tricount)
+        rows = _rows(t)
+        miembros = [m.display_name for m in _activos(t)]
+        return {"tricount": t.title, "moneda": t.currency, "movimientos": len(rows),
+                "csv": to_csv(rows, miembros)}
 
     @mcp.tool()
     def quitar_tricount(ctx: Context, tricount: str) -> dict:

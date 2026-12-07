@@ -60,3 +60,37 @@ assert key_from_link("Hola, te he añadido a mi tricount: Alpes 2026. únete: ht
 assert key_from_link("https://www.tricount.com/es/tABC123?x=1 gracias") == "tABC123"
 
 print("Todas las pruebas OK")
+
+# Historial
+from logic import filter_rows, paginate, summarize, to_csv  # noqa: E402
+
+ROWS = [
+    {"fecha": f"2026-12-0{1 + i % 7}", "descripcion": d, "tipo": tp, "categoria": c,
+     "importe": imp, "pagado_por": p, "reparto": rep}
+    for i, (d, tp, c, imp, p, rep) in enumerate([
+        ("Cena", "gasto", "comida", 30.0, "Tori", {"Tori": 15.0, "Chema": 15.0}),
+        ("Súper", "gasto", "supermercado", 20.0, "Chema", {"Tori": 10.0, "Chema": 10.0}),
+        ("Tori → Chema", "reembolso", None, 5.0, "Tori", {"Chema": 5.0}),
+        ("Cerveza folie", "gasto", "comida", 10.0, "Tori", {"Chema": 10.0}),
+    ])
+]
+assert [r["descripcion"] for r in filter_rows(ROWS, buscar="cerveza")] == ["Cerveza folie"]
+assert [r["descripcion"] for r in filter_rows(ROWS, buscar="super")] == ["Súper"]
+assert len(filter_rows(ROWS, pagado_por="tori")) == 3
+assert len(filter_rows(ROWS, tipo="gasto")) == 3
+assert [r["fecha"] for r in filter_rows(ROWS, desde=datetime(2026, 12, 2), hasta=datetime(2026, 12, 3))] == ["2026-12-02", "2026-12-03"]
+s = summarize(ROWS)
+assert s["total_gastado"] == 60.0 and s["num_gastos"] == 3 and s["num_movimientos"] == 4, s
+assert s["pagado_por_persona"] == {"Tori": 40.0, "Chema": 20.0}, s
+assert s["consumido_por_persona"] == {"Chema": 35.0, "Tori": 25.0}, s
+big = [{"i": i} for i in range(82)]
+page, p, total = paginate(big, 1, 50)
+assert len(page) == 50 and total == 2 and p == 1
+page, p, total = paginate(big, 2, 50)
+assert len(page) == 32 and page[0]["i"] == 50
+page, p, total = paginate(big, 9, 50)
+assert p == 2
+csv_txt = to_csv(ROWS, ["Tori", "Chema"])
+assert csv_txt.splitlines()[0] == "fecha;descripcion;tipo;categoria;importe;pagado_por;Tori;Chema"
+assert "Cena;gasto;comida;30,00;Tori;15,00;15,00" in csv_txt, csv_txt
+print("Pruebas de historial OK")

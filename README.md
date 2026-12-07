@@ -33,7 +33,10 @@ había registrado aparecen automáticamente.
 | `anadir_gasto` | Gasto a partes iguales (al céntimo), por importes o por proporciones, con categoría y fecha |
 | `registrar_reembolso` | "Chema le ha devuelto 15 € a Tori" |
 | `ver_saldos` | Saldos y propuesta de pagos para saldar |
-| `ultimos_gastos` | Últimos movimientos |
+| `ultimos_gastos` | Últimos movimientos (hasta 200) |
+| `historial` | Historial completo con filtros (fechas, quién pagó, texto, tipo), paginación y totales |
+| `exportar_csv` | Todo el historial en CSV, con la parte de cada miembro |
+| `soy_yo` | Indica qué miembro eres, para que tus gastos salgan como añadidos por ti |
 | `quitar_tricount` | Lo quita de la lista del servidor (no lo borra) |
 
 No hay herramientas para borrar gastos, miembros ni tricounts.

@@ -129,3 +129,91 @@ def key_from_link(value: str) -> str:
     if m:
         return m.group(1)
     return v.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1].split()[-1] if v else ""
+
+
+# --------------------------------------------------------------------------
+# Historial
+# --------------------------------------------------------------------------
+
+TIPOS = {"NORMAL": "gasto", "INCOME": "ingreso", "BALANCE": "reembolso"}
+
+
+def filter_rows(
+    rows: list[dict],
+    desde: datetime | None = None,
+    hasta: datetime | None = None,
+    pagado_por: str | None = None,
+    buscar: str | None = None,
+    tipo: str | None = None,
+) -> list[dict]:
+    """Filtra movimientos (dicts con fecha 'AAAA-MM-DD', descripcion, pagado_por, tipo)."""
+    out = []
+    d0 = desde.strftime("%Y-%m-%d") if desde else None
+    d1 = hasta.strftime("%Y-%m-%d") if hasta else None
+    q = norm(buscar) if buscar else None
+    p = norm(pagado_por) if pagado_por else None
+    t = norm(tipo) if tipo else None
+    for r in rows:
+        f = r.get("fecha") or ""
+        if d0 and f < d0:
+            continue
+        if d1 and f > d1:
+            continue
+        if p and norm(r.get("pagado_por")) != p:
+            continue
+        if q and q not in norm(r.get("descripcion")):
+            continue
+        if t and norm(r.get("tipo")) != t:
+            continue
+        out.append(r)
+    return out
+
+
+def summarize(rows: list[dict]) -> dict:
+    """Totales de un conjunto de movimientos (solo cuenta los gastos)."""
+    gastos = [r for r in rows if r.get("tipo") == "gasto"]
+    por_pagador: dict[str, float] = {}
+    por_consumo: dict[str, float] = {}
+    por_categoria: dict[str, float] = {}
+    for r in gastos:
+        por_pagador[r["pagado_por"] or "?"] = por_pagador.get(r["pagado_por"] or "?", 0) + r["importe"]
+        cat = r.get("categoria") or "sin categoría"
+        por_categoria[cat] = por_categoria.get(cat, 0) + r["importe"]
+        for n, v in (r.get("reparto") or {}).items():
+            por_consumo[n] = por_consumo.get(n, 0) + v
+    rnd = lambda d: dict(sorted(((k, round(v, 2)) for k, v in d.items()), key=lambda kv: -kv[1]))  # noqa: E731
+    return {
+        "num_movimientos": len(rows),
+        "num_gastos": len(gastos),
+        "total_gastado": round(sum(r["importe"] for r in gastos), 2),
+        "pagado_por_persona": rnd(por_pagador),
+        "consumido_por_persona": rnd(por_consumo),
+        "por_categoria": rnd(por_categoria),
+    }
+
+
+def paginate(rows: list[dict], pagina: int, por_pagina: int) -> tuple[list[dict], int, int]:
+    """(filas de la página, página efectiva, total de páginas)."""
+    por_pagina = max(1, min(int(por_pagina), 200))
+    total = max(1, -(-len(rows) // por_pagina))
+    pagina = max(1, min(int(pagina), total))
+    i = (pagina - 1) * por_pagina
+    return rows[i:i + por_pagina], pagina, total
+
+
+def to_csv(rows: list[dict], miembros: list[str]) -> str:
+    """CSV (separado por ;) con una columna por miembro con su parte."""
+    import csv
+    import io
+
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(["fecha", "descripcion", "tipo", "categoria", "importe", "pagado_por", *miembros])
+    for r in rows:
+        rep = r.get("reparto") or {}
+        w.writerow([
+            r.get("fecha"), r.get("descripcion"), r.get("tipo"), r.get("categoria") or "",
+            f"{r['importe']:.2f}".replace(".", ","), r.get("pagado_por") or "",
+            *[f"{rep[m]:.2f}".replace(".", ",") if m in rep else "" for m in miembros],
+        ])
+    return buf.getvalue()
