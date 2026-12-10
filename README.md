@@ -1,4 +1,4 @@
-# Tricount-Pro
+# Tricount-MCP
 
 Servidor MCP para gestionar **varios tricounts** desde Claude (o ChatGPT):
 registrar los que ya tienes, crear nuevos, añadir miembros, gastos y
